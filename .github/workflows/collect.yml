@@ -110,7 +110,8 @@ jobs:
           KSHETRA_STAGING_URL: ${{ secrets.STAGING_URL }}
         run: |
           set -o pipefail
-          mkdir -p ~/models
+          # The image runs as `node`, not the runner user: the model cache must be writable for it.
+          mkdir -p ~/models && chmod 777 ~/models
           provider=off
           curl -sf http://127.0.0.1:5000/languages >/dev/null 2>&1 && provider=libretranslate
           docker run --rm --network host \

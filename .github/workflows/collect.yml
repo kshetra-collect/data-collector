@@ -1,0 +1,126 @@
+# Cloud collection for Kshetra (docs/adr/0018-cloud-ingest.md in the private repo). Lives at
+# .github/workflows/collect.yml in kshetra-collect/data-collector, a public repo in its own org.
+# Each shard joins the tailnet for this run only, claims due cities from the staging database on
+# jetty, collects, translates and embeds them in the private image, and writes them back.
+# Logs are public: the collector prints city names and counts only, and secrets are masked.
+#
+# Secrets: TS_OAUTH_CLIENT_ID, TS_OAUTH_SECRET (Tailscale OAuth client, tag:kshetra-collect),
+# STAGING_URL (collector login), DOCKER_USERNAME, DOCKER_TOKEN (read-only), IMAGE (repo:tag).
+# Variables: LT_LANGUAGES (comma-separated LibreTranslate codes whose model licences allow
+# commercial use; unset = no translation), SHARDS is the dispatch input (default 12).
+name: Collect
+on:
+  # Schedule off until the 12-shard test passes.
+  # schedule:
+  #   - cron: '17 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      shards:
+        description: Parallel jobs (1-20)
+        default: '12'
+
+concurrency:
+  group: collect
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      shards: ${{ steps.s.outputs.shards }}
+    steps:
+      - id: s
+        run: |
+          n="${{ inputs.shards || '12' }}"
+          [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= 20 )) || n=12
+          echo "shards=$(seq -s, 1 "$n" | sed 's/^/[/; s/$/]/')" >> "$GITHUB_OUTPUT"
+
+  collect:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    services:
+      # Scratch caches for this shard only (translations, source health); thrown away after.
+      db:
+        image: postgres:17-bookworm
+        env:
+          POSTGRES_USER: kshetra
+          POSTGRES_PASSWORD: scratch
+          POSTGRES_DB: kshetra
+        ports: ['5432:5432']
+        options: --health-cmd "pg_isready -U kshetra" --health-interval 5s --health-timeout 3s --health-retries 20
+    env:
+      LT_LANGUAGES: ${{ vars.LT_LANGUAGES }}
+    steps:
+      - name: Join the tailnet (this run only)
+        uses: tailscale/github-action@v4.4.0
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:kshetra-collect
+
+      - name: Wait for the staging database
+        env:
+          STAGING_URL: ${{ secrets.STAGING_URL }}
+        run: |
+          hostport=$(printf '%s' "$STAGING_URL" | sed -E 's#^[^@]*@([^/?]*).*#\1#')
+          host=${hostport%:*}; port=${hostport##*:}
+          for _ in $(seq 1 30); do
+            if timeout 3 bash -c "</dev/tcp/$host/$port" 2>/dev/null; then echo "staging reachable"; exit 0; fi
+            sleep 2
+          done
+          echo "staging unreachable"; exit 1
+
+      - name: Model caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/models
+            ~/lt
+          key: models-minilm-l12-v2-lt-v1.9.6-${{ vars.LT_LANGUAGES }}
+
+      - name: Start LibreTranslate
+        if: env.LT_LANGUAGES != ''
+        run: |
+          mkdir -p ~/lt && chmod 777 ~/lt
+          docker run -d --name lt -p 127.0.0.1:5000:5000 -v ~/lt:/home/libretranslate/.local \
+            -e LT_LOAD_ONLY="en,$LT_LANGUAGES" -e LT_UPDATE_MODELS=false \
+            libretranslate/libretranslate:v1.9.6 >/dev/null
+          for _ in $(seq 1 180); do
+            curl -sf http://127.0.0.1:5000/languages >/dev/null && { echo "LibreTranslate ready"; exit 0; }
+            sleep 5
+          done
+          echo "LibreTranslate did not start; collecting without translation"
+          docker rm -f lt >/dev/null
+
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_TOKEN }}
+
+      - name: Collect
+        env:
+          KSHETRA_STAGING_URL: ${{ secrets.STAGING_URL }}
+        run: |
+          set -o pipefail
+          mkdir -p ~/models
+          provider=off
+          curl -sf http://127.0.0.1:5000/languages >/dev/null 2>&1 && provider=libretranslate
+          docker run --rm --network host \
+            -e KSHETRA_STAGING_URL \
+            -e KSHETRA_DATABASE_URL=postgres://kshetra:scratch@127.0.0.1:5432/kshetra \
+            -e KSHETRA_TRANSLATE_PROVIDER="$provider" -e KSHETRA_TRANSLATE="$([ "$provider" = off ] && echo off || echo on)" \
+            -e KSHETRA_LIBRETRANSLATE_URL=http://127.0.0.1:5000 \
+            -e KSHETRA_MODELS=/models -v ~/models:/models \
+            -e KSHETRA_CONTACT=https://github.com/${{ github.repository }} \
+            -e KSHETRA_LOW_MEMORY=0 -e NODE_NO_WARNINGS=1 \
+            -e SHARD=${{ matrix.shard }} -e GITHUB_RUN_ID -e PARALLEL=3 -e BUDGET_MIN=35 \
+            "${{ secrets.IMAGE }}" node scripts/cloud-collect.mjs | tee run.log
+          echo "shard ${{ matrix.shard }}: $(tail -n 1 run.log)" >> "$GITHUB_STEP_SUMMARY"
